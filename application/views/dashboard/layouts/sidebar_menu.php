@@ -430,6 +430,11 @@ $isEnrollment =
                         Record Payments
                     </a>
                 </li>
+                <li class="nav-item">
+                    <a href="<?= site_url('finance/payment-reminders'); ?>" class="nav-link text-secondary <?= $isFinance && in_array($currentMethod, ['payment_reminders', 'email_payment_reminder'], true) ? 'submenu-active' : ''; ?>">
+                        Payment Reminders
+                    </a>
+                </li>
                 <?php endif; ?>
                 <?php if (has_permission('finance.reports.view')): ?>
                 <li class="nav-item">

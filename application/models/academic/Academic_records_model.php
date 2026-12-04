@@ -10,7 +10,7 @@ class Academic_records_model extends CI_Model
             ->where('sections.year', $assignment->offering_school_year)
             ->where('sections.grade', $assignment->offering_grade_code)
             ->where('sections.status', 'Active')
-            ->where('EXISTS (SELECT 1 FROM student_enrollments e WHERE e.academic_year = sections.year AND e.status = "active" AND (e.section_id = sections.id OR e.section = sections.section OR e.section = CAST(sections.id AS CHAR)) AND (e.grade_level = sections.grade OR e.grade_level = CONCAT("Grade ", sections.grade) OR (sections.grade = "N" AND e.grade_level IN ("N", "Nursery")) OR (sections.grade = "K" AND e.grade_level IN ("K", "Kindergarten"))))', null, false)
+            ->where('EXISTS (SELECT 1 FROM student_enrollments e WHERE e.academic_year = sections.year AND e.status = "active" AND ((e.section_id IS NOT NULL AND e.section_id = sections.id) OR (e.section_id IS NULL AND (e.section = sections.section OR e.section = CAST(sections.id AS CHAR)))) AND (e.grade_level = sections.grade OR e.grade_level = CONCAT("Grade ", sections.grade) OR (sections.grade = "N" AND e.grade_level IN ("N", "Nursery")) OR (sections.grade = "K" AND e.grade_level IN ("K", "Kindergarten"))))', null, false)
             ->order_by('sections.section', 'ASC')->get()->result();
     }
 
@@ -22,7 +22,7 @@ class Academic_records_model extends CI_Model
             ->join('academic_sections s', 's.id = ' . (int) $sectionId, 'inner')
             ->where('e.academic_year', $assignment->offering_school_year)->where('e.status', 'active')
             ->where('s.id', (int) $sectionId)->where('s.status', 'Active')
-            ->where('(e.section_id = s.id OR e.section = s.section OR e.section = CAST(s.id AS CHAR))', null, false)
+            ->where('((e.section_id IS NOT NULL AND e.section_id = s.id) OR (e.section_id IS NULL AND (e.section = s.section OR e.section = CAST(s.id AS CHAR))))', null, false)
             ->where($grade, null, false)->where('st.deleted_at IS NULL', null, false)
             ->order_by('st.last_name', 'ASC')->order_by('st.first_name', 'ASC')->get()->result();
     }
@@ -61,6 +61,54 @@ class Academic_records_model extends CI_Model
         if ($this->db->trans_status() === false) { $this->db->trans_rollback(); return ['ok' => false, 'code' => 'save_failed']; }
         $this->db->trans_commit();
         return ['ok' => true, 'session_id' => $sessionId];
+    }
+
+    /** Add missing student rows and queue changes to existing rows atomically. */
+    public function complete_attendance_session($sessionId, array $additions, array $changes, $reason, $userId)
+    {
+        $sessionId = (int) $sessionId;
+        $this->db->trans_begin();
+        $added = [];
+        $session = $this->db->query('SELECT id FROM student_attendance_sessions WHERE id = ? FOR UPDATE', [$sessionId])->row();
+        if (!$session) { $this->db->trans_rollback(); return ['ok' => false, 'code' => 'session_missing']; }
+
+        foreach ($additions as $enrollmentId => $status) {
+            if (!in_array($status, ['present', 'absent', 'late', 'excused'], true)) { $this->db->trans_rollback(); return ['ok' => false, 'code' => 'invalid_status']; }
+            $exists = $this->db->where('session_id', $sessionId)->where('enrollment_id', (int) $enrollmentId)
+                ->count_all_results('student_attendance');
+            if ($exists) { $this->db->trans_rollback(); return ['ok' => false, 'code' => 'entry_exists']; }
+            if (!$this->db->insert('student_attendance', [
+                'session_id' => $sessionId, 'enrollment_id' => (int) $enrollmentId,
+                'attendance_status' => $status, 'updated_by' => (int) $userId
+            ])) { $this->db->trans_rollback(); return ['ok' => false, 'code' => 'save_failed']; }
+            $added[] = ['enrollment_id' => (int) $enrollmentId, 'attendance_id' => (int) $this->db->insert_id(), 'status' => $status];
+        }
+
+        $recordIds = [];
+        foreach ($changes as $change) {
+            $record = $change['record'] ?? null;
+            $status = $change['status'] ?? '';
+            if (!$record || !in_array($status, ['present', 'absent', 'late', 'excused'], true)) { $this->db->trans_rollback(); return ['ok' => false, 'code' => 'invalid_change']; }
+            $belongs = $this->db->where('id', (int) $record->id)->where('session_id', $sessionId)->count_all_results('student_attendance');
+            if (!$belongs) { $this->db->trans_rollback(); return ['ok' => false, 'code' => 'invalid_change']; }
+            $recordIds[] = (int) $record->id;
+        }
+        if ($recordIds) {
+            $pending = $this->db->where('record_type', 'attendance')->where('status', 'pending')->where_in('record_id', $recordIds)
+                ->get('academic_correction_requests')->result();
+            if ($pending) { $this->db->trans_rollback(); return ['ok' => false, 'code' => 'request_pending']; }
+            foreach ($changes as $change) {
+                if (!$this->db->insert('academic_correction_requests', [
+                    'record_type' => 'attendance', 'record_id' => (int) $change['record']->id,
+                    'proposed_values' => json_encode(['attendance_status' => $change['status']]),
+                    'reason' => trim((string) $reason), 'requested_by' => (int) $userId
+                ])) { $this->db->trans_rollback(); return ['ok' => false, 'code' => 'save_failed']; }
+            }
+        }
+
+        if ($this->db->trans_status() === false) { $this->db->trans_rollback(); return ['ok' => false, 'code' => 'save_failed']; }
+        $this->db->trans_commit();
+        return ['ok' => true, 'added' => $added, 'changes' => $changes];
     }
 
     public function request_attendance_corrections(array $changes, $reason, $userId)
@@ -149,7 +197,8 @@ class Academic_records_model extends CI_Model
                 . '(SELECT g.midterm_grade FROM student_subject_grades g JOIN employee_subject_assignments ga ON ga.id = g.assignment_id WHERE ga.subject_id = sub.id AND g.enrollment_id = ' . $studentEnrollmentId . ' ORDER BY g.updated_at DESC LIMIT 1) AS midterm_grade, '
                 . '(SELECT g.finals_grade FROM student_subject_grades g JOIN employee_subject_assignments ga ON ga.id = g.assignment_id WHERE ga.subject_id = sub.id AND g.enrollment_id = ' . $studentEnrollmentId . ' ORDER BY g.updated_at DESC LIMIT 1) AS finals_grade, '
                 . '(SELECT g.final_grade FROM student_subject_grades g JOIN employee_subject_assignments ga ON ga.id = g.assignment_id WHERE ga.subject_id = sub.id AND g.enrollment_id = ' . $studentEnrollmentId . ' ORDER BY g.updated_at DESC LIMIT 1) AS final_grade, '
-                . '(SELECT g.review_status FROM student_subject_grades g JOIN employee_subject_assignments ga ON ga.id = g.assignment_id WHERE ga.subject_id = sub.id AND g.enrollment_id = ' . $studentEnrollmentId . ' ORDER BY g.updated_at DESC LIMIT 1) AS review_status', false)
+                . '(SELECT g.review_status FROM student_subject_grades g JOIN employee_subject_assignments ga ON ga.id = g.assignment_id WHERE ga.subject_id = sub.id AND g.enrollment_id = ' . $studentEnrollmentId . ' ORDER BY g.updated_at DESC LIMIT 1) AS review_status, '
+                . '(SELECT g.review_note FROM student_subject_grades g JOIN employee_subject_assignments ga ON ga.id = g.assignment_id WHERE ga.subject_id = sub.id AND g.enrollment_id = ' . $studentEnrollmentId . ' ORDER BY g.updated_at DESC LIMIT 1) AS review_note', false)
             ->from('academic_subjects sub')->where('sub.school_year', $enrollment->academic_year)
             ->where('sub.grade_code', $this->grade_code($enrollment->grade_level))
             ->where('EXISTS (SELECT 1 FROM employee_subject_assignments a WHERE a.subject_id = sub.id)', null, false)

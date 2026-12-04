@@ -94,6 +94,31 @@ class Parent_model extends CI_Model
             ->get('parent_portal_login_codes')->row();
     }
 
+    /** Count recent OTP requests by opaque email/IP keys. */
+    public function count_parent_otp_requests($emailKey, $ipKey, $since)
+    {
+        $emailCount = $this->db->where('email_key', (string) $emailKey)
+            ->where('requested_at >=', $since)->count_all_results('parent_portal_otp_requests');
+        $ipCount = $this->db->where('ip_key', (string) $ipKey)
+            ->where('requested_at >=', $since)->count_all_results('parent_portal_otp_requests');
+        return ['email' => (int) $emailCount, 'ip' => (int) $ipCount];
+    }
+
+    /** Record every valid-format request, including unlinked emails. */
+    public function record_parent_otp_request($emailKey, $ipKey)
+    {
+        $inserted = $this->db->insert('parent_portal_otp_requests', [
+            'email_key' => (string) $emailKey,
+            'ip_key' => (string) $ipKey,
+            'requested_at' => date('Y-m-d H:i:s')
+        ]);
+        if (!$inserted) return false;
+        // Keep the throttle table bounded without requiring a scheduled job.
+        $this->db->where('requested_at <', date('Y-m-d H:i:s', time() - 86400))
+            ->delete('parent_portal_otp_requests');
+        return true;
+    }
+
     public function save_parent_login_code($email, $codeHash, $expiresAt)
     {
         $email = strtolower(trim((string) $email));

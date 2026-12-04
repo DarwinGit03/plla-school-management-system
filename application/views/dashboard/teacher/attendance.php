@@ -16,11 +16,11 @@
 <form method="post" action="<?= site_url('my-classes/' . (int) $assignment->id . '/attendance/save'); ?>">
     <input type="hidden" name="<?= html_escape($this->security->get_csrf_token_name()); ?>" value="<?= html_escape($this->security->get_csrf_hash()); ?>">
     <input type="hidden" name="section_id" value="<?= (int) $selected_section_id; ?>"><input type="hidden" name="attendance_date" value="<?= html_escape($attendance_date); ?>">
-    <?php if ($session): ?><div class="alert alert-warning">Attendance was recorded. Any changed status below will be submitted as a correction request.</div><?php endif; ?>
+    <?php if ($session): ?><div class="alert alert-warning">Attendance was recorded. Entries marked Missing can be added now; changing a recorded status requires reviewer approval.</div><?php endif; ?>
     <div class="table-responsive"><table class="table table-hover align-middle"><thead class="table-light"><tr><th>Student no.</th><th>Student</th><th>Attendance status</th><?php if ($session): ?><th>Current</th><?php endif; ?></tr></thead><tbody>
     <?php foreach ($students as $student): $record = $attendance[(int) $student->enrollment_id] ?? null; $name = trim(implode(' ', array_filter([$student->first_name, $student->middle_name, $student->last_name]))); ?>
         <tr><td><?= html_escape($student->student_no ?: '—'); ?></td><td><?= html_escape($name); ?></td><td><select class="form-select" name="attendance[<?= (int) $student->enrollment_id; ?>]" required><option value="">Select status</option><?php foreach (['present' => 'Present', 'absent' => 'Absent', 'late' => 'Late', 'excused' => 'Excused'] as $value => $label): ?><option value="<?= $value; ?>" <?= $record && $record->attendance_status === $value ? 'selected' : ''; ?>><?= $label; ?></option><?php endforeach; ?></select></td><?php if ($session): ?><td><?= html_escape(ucfirst($record->attendance_status ?? 'Missing')); ?></td><?php endif; ?></tr>
     <?php endforeach; ?></tbody></table></div>
     <?php if ($session): ?><div class="mb-3"><label class="form-label" for="attendanceReason">Reason for requested changes</label><textarea class="form-control" id="attendanceReason" name="correction_reason" maxlength="500" rows="2" placeholder="Required only when changing a recorded status"></textarea></div><?php endif; ?>
-    <button class="btn btn-primary" type="submit"><?= $session ? 'Request attendance corrections' : 'Record attendance'; ?></button>
+    <button class="btn btn-primary" type="submit"><?= $session ? 'Save missing entries / request corrections' : 'Record attendance'; ?></button>
 </form><?php endif; ?></div></section>

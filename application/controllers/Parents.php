@@ -120,34 +120,46 @@ class Parents extends MY_Controller
             return $this->portal_login_message('Enter a valid email address.', 'danger');
         }
 
-        // Keep the response identical for known and unknown addresses to prevent account discovery.
+        $ip = (string) $this->input->ip_address();
+        $key = (string) $this->config->item('encryption_key');
+        $emailKey = hash_hmac('sha256', $email, $key);
+        $ipKey = hash_hmac('sha256', $ip, $key);
+        $now = time();
+        $recent = $this->Parent_model->count_parent_otp_requests($emailKey, $ipKey, date('Y-m-d H:i:s', $now - 3600));
+        $recentMinute = $this->Parent_model->count_parent_otp_requests($emailKey, $ipKey, date('Y-m-d H:i:s', $now - 60));
+        $tracked = $this->Parent_model->record_parent_otp_request($emailKey, $ipKey);
+        $rateLimited = !$tracked || $recentMinute['email'] >= 1 || $recent['email'] >= 5 || $recent['ip'] >= 20;
+
+        // Give linked, unlinked, throttled, and mail-failure requests the same response.
+        $this->session->set_userdata('parent_portal_pending_email', $email);
+        $genericMessage = 'If this email is linked to a student, a sign-in code will be sent. If it does not arrive, try again later or contact the school office.';
+        if ($rateLimited) {
+            return $this->portal_login_message($genericMessage, 'info', $email);
+        }
         if (!$this->Parent_model->has_guardian_email($email)) {
-            $this->session->set_flashdata('parent_portal_message', 'If this email is linked to a student, a sign-in code will be sent.');
-            $this->session->set_flashdata('parent_portal_message_type', 'info');
-            return redirect('parent-portal/login');
+            return $this->portal_login_message($genericMessage, 'info', $email);
         }
 
+        // Retain the existing cooldown for codes created before request tracking was added.
         $existing = $this->Parent_model->get_parent_login_code($email);
-        if ($existing && strtotime($existing->sent_at) > time() - 60) {
-            return $this->portal_login_message('A code was recently sent. Please wait one minute before requesting another.', 'warning', $email);
+        if ($existing && strtotime($existing->sent_at) > $now - 60) {
+            return $this->portal_login_message($genericMessage, 'info', $email);
         }
 
         $code = (string) random_int(100000, 999999);
         if (!$this->Parent_model->save_parent_login_code($email, password_hash($code, PASSWORD_DEFAULT), date('Y-m-d H:i:s', time() + 300))) {
             log_message('error', 'Could not save a parent portal sign-in code.');
-            return $this->portal_login_message('Unable to start sign-in right now. Please try again later.', 'danger', $email);
+            return $this->portal_login_message($genericMessage, 'info', $email);
         }
 
         $sent = $this->mail_service->sendParentLoginOTP($email, $code);
         if (empty($sent['status'])) {
             $this->Parent_model->delete_parent_login_code($email);
-            return $this->portal_login_message('We could not send the code. Please contact the school office.', 'danger', $email);
+            log_message('error', 'Parent portal OTP delivery failed. Check configured mail service and provider logs.');
+            return $this->portal_login_message($genericMessage, 'info', $email);
         }
 
-        $this->session->set_userdata('parent_portal_pending_email', $email);
-        $this->session->set_flashdata('parent_portal_message', 'A sign-in code was sent if this email is linked to a student. It expires in 5 minutes.');
-        $this->session->set_flashdata('parent_portal_message_type', 'success');
-        return redirect('parent-portal/login');
+        return $this->portal_login_message($genericMessage, 'info', $email);
     }
 
     public function verify_code()
@@ -163,18 +175,18 @@ class Parents extends MY_Controller
         if (!$record || strtotime($record->expires_at) < time() || (int) $record->attempts >= 5) {
             $this->Parent_model->delete_parent_login_code($email);
             $this->session->unset_userdata('parent_portal_pending_email');
-            return $this->portal_login_message('This code expired or is no longer valid. Request a new code.', 'warning');
+            return $this->portal_login_message('The code could not be verified. Request a new code and try again.', 'warning');
         }
 
         if (!password_verify($code, $record->code_hash)) {
             $this->Parent_model->increment_parent_login_attempts($email);
-            return $this->portal_login_message('That code is not correct. Please check it and try again.', 'danger', $email);
+            return $this->portal_login_message('The code could not be verified. Request a new code and try again.', 'warning', $email);
         }
 
         if (!$this->Parent_model->has_guardian_email($email)) {
             $this->Parent_model->delete_parent_login_code($email);
             $this->session->unset_userdata('parent_portal_pending_email');
-            return $this->portal_login_message('This parent account is not linked to a student. Contact the school office.', 'danger');
+            return $this->portal_login_message('The code could not be verified. Request a new code and try again.', 'warning');
         }
 
         $this->session->sess_regenerate(true);

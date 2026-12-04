@@ -149,14 +149,18 @@ class Academic_records extends MY_Controller
         $enrollment = $this->db->where('id', $enrollmentId)->where_in('status', ['active', 'completed'])->get('student_enrollments')->row();
         $decision = trim((string) $this->input->post('decision', true));
         $date = trim((string) $this->input->post('decision_date', true));
-        $nextGrade = trim((string) $this->input->post('next_grade_code', true));
+        $nextGrade = $this->fee_configuration_model->grade_code(trim((string) $this->input->post('next_grade_code', true)));
         $notes = trim((string) $this->input->post('notes', true));
         if (!$enrollment || !in_array($decision, ['promoted', 'retained', 'transferred'], true) || !$this->valid_date($date) || strlen($notes) > 500) {
             $this->session->set_flashdata('error', 'Enter a valid student, year-end decision, date, and optional note.');
             return redirect('academic/promotions');
         }
-        if (strlen($nextGrade) > 30 || ($decision === 'promoted' && $nextGrade === '')) {
-            $this->session->set_flashdata('error', 'Enter the next grade for a promoted student.');
+        $configuredGrades = $this->fee_configuration_model->get_grade_codes_by_year($enrollment->academic_year);
+        $configuredGradeCodes = array_map(function ($grade) {
+            return $this->fee_configuration_model->grade_code($grade->grade ?? '');
+        }, $configuredGrades);
+        if ($decision === 'promoted' && ($nextGrade === '' || !in_array($nextGrade, $configuredGradeCodes, true))) {
+            $this->session->set_flashdata('error', 'Choose a configured next grade for the promoted student.');
             return redirect('academic/promotions?' . http_build_query(['school_year' => $enrollment->academic_year]));
         }
         if ($decision !== 'promoted') $nextGrade = null;

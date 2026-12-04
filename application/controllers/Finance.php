@@ -13,6 +13,7 @@ class Finance extends MY_Controller
         );
         $this->load->model('finance/payment_model');
         $this->load->model('finance/finance_report_model');
+        $this->load->library('Mail_service');
     }
 
     public function index()
@@ -103,6 +104,155 @@ class Finance extends MY_Controller
             'report' => $data,
             'filter_error' => $filters['_error']
         ]);
+    }
+
+    /** Review current unpaid balances and email a guardian reminder. */
+    public function payment_reminders()
+    {
+        $this->requirePermission('finance.payments.manage');
+        $schoolYears = $this->fee_configuration_model->get_school_years();
+        $yearValues = array_map(function ($year) { return (string) $year->school_year; }, $schoolYears);
+        $schoolYear = $this->resolve_school_year_filter($yearValues, 'school_year');
+        $grades = $schoolYear !== '' ? $this->fee_configuration_model->get_grade_codes_by_year($schoolYear) : [];
+        $gradeValues = array_map(function ($grade) { return (string) $grade->grade; }, $grades);
+        $requestedGrade = trim((string) $this->input->get('grade', true));
+        $grade = in_array($requestedGrade, $gradeValues, true) ? $requestedGrade : '';
+        $this->load->library('Student_service');
+        $sections = ($schoolYear !== '' && $grade !== '')
+            ? $this->student_service->get_sections_by_year_and_grade($schoolYear, $grade)
+            : [];
+        $sectionValues = array_map(function ($section) { return (string) $section->section; }, $sections);
+        $requestedSection = trim((string) $this->input->get('section', true));
+        $section = in_array($requestedSection, $sectionValues, true) ? $requestedSection : '';
+        $search = trim((string) $this->input->get('search', true));
+        $rows = $schoolYear !== ''
+            ? $this->payment_model->get_outstanding_enrollments($schoolYear, $grade, $section, $search)
+            : [];
+        $totalBalance = 0.0;
+        foreach ($rows as $row) $totalBalance += (float) $row->outstanding_balance;
+
+        $this->load->view('dashboard/layouts/master', [
+            'title' => 'Payment Reminders',
+            'page_title' => 'Payment Reminders',
+            'page_subtitle' => 'Review unpaid student fee items and email a reminder to a saved guardian contact.',
+            'breadcrumb' => ['Finance', 'Payment Reminders'],
+            'content' => 'finance/payment_reminders/index',
+            'school_years' => $schoolYears,
+            'school_year' => $schoolYear,
+            'grades' => $grades,
+            'grade' => $grade,
+            'sections' => $sections,
+            'section' => $section,
+            'search' => $search,
+            'students' => $rows,
+            'total_balance' => $totalBalance,
+            'success_message' => $this->session->flashdata('success'),
+            'error_message' => $this->session->flashdata('error')
+        ]);
+    }
+
+    public function email_payment_reminder($enrollmentId)
+    {
+        $this->requirePermission('finance.payments.manage');
+        if ($this->input->method(true) !== 'POST') { show_404(); return; }
+
+        $schoolYear = trim((string) $this->input->post('school_year', true));
+        $schoolYears = array_map(function ($year) { return (string) $year->school_year; }, $this->fee_configuration_model->get_school_years());
+        $grade = trim((string) $this->input->post('grade', true));
+        $section = trim((string) $this->input->post('section', true));
+        $search = trim((string) $this->input->post('search', true));
+        $redirect = 'finance/payment-reminders?' . http_build_query([
+            'school_year' => in_array($schoolYear, $schoolYears, true) ? $schoolYear : '',
+            'grade' => $grade, 'section' => $section, 'search' => $search
+        ]);
+        if (!in_array($schoolYear, $schoolYears, true) || (int) $enrollmentId < 1) {
+            $this->session->set_flashdata('error', 'Choose a valid school year and outstanding student enrollment.');
+            return redirect($redirect);
+        }
+
+        // Recheck the enrollment and balance at send time; never trust a posted amount or email.
+        $eligible = $this->payment_model->get_outstanding_enrollments($schoolYear, '', '', '', (int) $enrollmentId);
+        if (!$eligible) {
+            $this->session->set_flashdata('error', 'This enrollment no longer has an outstanding balance. Refresh the list.');
+            return redirect($redirect);
+        }
+        $student = $eligible[0];
+        $guardian = null;
+        foreach ($this->payment_model->get_guardians_for_reminder((int) $student->student_id) as $contact) {
+            if (filter_var(trim((string) $contact->email), FILTER_VALIDATE_EMAIL)) { $guardian = $contact; break; }
+        }
+        if (!$guardian) {
+            $this->session->set_flashdata('error', 'No valid guardian email is saved for this student. Update the guardian contact before sending a reminder.');
+            return redirect($redirect);
+        }
+
+        $feeItems = $this->payment_model->get_fee_items_for_reminder((int) $enrollmentId);
+        if (!$feeItems) {
+            $this->session->set_flashdata('error', 'This enrollment no longer has unpaid fee items. Refresh the list.');
+            return redirect($redirect);
+        }
+        $balance = 0.0;
+        $itemRows = '';
+        $categoryCounts = [];
+        foreach ($feeItems as $item) {
+            $categoryKey = strtolower(trim((string) $item->fee_category));
+            $categoryCounts[$categoryKey] = ($categoryCounts[$categoryKey] ?? 0) + 1;
+        }
+        $categoryShown = [];
+        $today = date('Y-m-d');
+        foreach ($feeItems as $item) {
+            $itemBalance = (float) $item->balance;
+            $balance += $itemBalance;
+            $dueDate = trim((string) $item->payment_date);
+            if ($itemBalance <= 0) {
+                $status = 'Paid';
+                $statusColor = '#198754';
+            } elseif ($dueDate !== '' && $dueDate < $today) {
+                $status = 'Overdue';
+                $statusColor = '#dc3545';
+            } elseif ($dueDate !== '') {
+                $status = 'Upcoming';
+                $statusColor = '#b58100';
+            } else {
+                $status = 'No due date';
+                $statusColor = '#6c757d';
+            }
+
+            $categoryKey = strtolower(trim((string) $item->fee_category));
+            $categoryCell = '';
+            if (empty($categoryShown[$categoryKey])) {
+                $categoryShown[$categoryKey] = true;
+                $categoryCell = '<td rowspan="' . (int) $categoryCounts[$categoryKey] . '" style="vertical-align:middle;font-weight:600;background:#f4f7fb">'
+                    . html_escape(ucwords(str_replace('_', ' ', $item->fee_category))) . '</td>';
+            }
+            $itemRows .= '<tr>' . $categoryCell
+                . '<td>' . html_escape($item->payment_label) . '</td>'
+                . '<td>' . ($dueDate !== '' ? html_escape($dueDate) : '—') . '</td>'
+                . '<td><span style="display:inline-block;padding:3px 8px;border-radius:10px;color:#fff;background:' . $statusColor . '">' . html_escape($status) . '</span></td>'
+                . '<td style="text-align:right">PHP ' . number_format($itemBalance, 2) . '</td></tr>';
+        }
+        $studentName = trim(implode(' ', array_filter([$student->first_name, $student->middle_name, $student->last_name, $student->suffix])));
+        $guardianName = trim(implode(' ', array_filter([$guardian->first_name, $guardian->last_name])));
+        $body = '<p>Dear ' . html_escape($guardianName !== '' ? $guardianName : 'Parent/Guardian') . ',</p>'
+            . '<p>This is a friendly reminder that our records show an outstanding balance for <strong>' . html_escape($studentName) . '</strong>'
+            . ' (student no. ' . html_escape($student->student_no ?: 'not recorded') . ') for school year ' . html_escape($schoolYear) . '.</p>'
+            . '<p style="font-size:13px;color:#555">Paid items are included for reference. Outstanding balance includes unpaid and partially paid items only.</p>'
+            . '<table cellpadding="7" cellspacing="0" border="1" style="border-collapse:collapse;width:100%"><thead style="background:#edf2f7"><tr><th>Category</th><th>Fee item</th><th>Due date</th><th>Status</th><th>Balance</th></tr></thead><tbody>' . $itemRows . '</tbody>'
+            . '<tfoot><tr><th colspan="4" style="text-align:right">Total outstanding balance</th><th style="text-align:right">PHP ' . number_format($balance, 2) . '</th></tr></tfoot></table>'
+            . '<p>If you have already made this payment, please disregard this reminder or contact the school office so we can verify our records. For questions about the balance, please contact the school office.</p>'
+            . '<p>Regards,<br>Precious Little Lights Academy</p>';
+        $sent = $this->mail_service->send($guardian->email, 'Friendly payment reminder - ' . $studentName, $body);
+        if (empty($sent['status'])) {
+            log_message('error', 'Finance payment reminder email failed for enrollment #' . (int) $enrollmentId . '.');
+            $this->session->set_flashdata('error', 'The reminder could not be sent. Check the email delivery settings or try again later.');
+            return redirect($redirect);
+        }
+
+        $this->audit_log_service->log('Finance', 'PAYMENT_REMINDER_SENT', (int) $enrollmentId,
+            'Sent a payment reminder to the guardian of ' . $studentName . ' (student no. ' . ($student->student_no ?: 'not recorded') . ') for school year ' . $schoolYear . '.',
+            ['student_id' => (int) $student->student_id, 'enrollment_id' => (int) $enrollmentId, 'school_year' => $schoolYear, 'recipient_email' => $guardian->email, 'balance' => number_format($balance, 2, '.', '')]);
+        $this->session->set_flashdata('success', 'Payment reminder sent to ' . $guardian->email . '.');
+        return redirect($redirect);
     }
 
     /** Export the filtered finance summary as spreadsheet-safe CSV. */

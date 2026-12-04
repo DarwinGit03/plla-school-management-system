@@ -107,6 +107,81 @@ class Payment_model extends CI_Model
         return $rows;
     }
 
+    /** List enrollments with a current unpaid balance for the finance reminder queue. */
+    public function get_outstanding_enrollments($schoolYear, $grade = '', $section = '', $search = '', $enrollmentId = 0)
+    {
+        $this->db->reset_query();
+        $this->db
+            ->select("students.id AS student_id, students.student_no, students.first_name, students.middle_name, students.last_name, students.suffix,
+                enrollments.id AS enrollment_id, enrollments.academic_year, enrollments.grade_level,
+                COALESCE(NULLIF(sections.section, ''), NULLIF(enrollments.section, ''), 'Unassigned') AS section_name,
+                (SELECT guardian.email FROM student_guardians guardian
+                    WHERE guardian.student_id = students.id AND guardian.email IS NOT NULL AND TRIM(guardian.email) <> ''
+                    ORDER BY guardian.is_primary DESC, guardian.id ASC LIMIT 1) AS guardian_email,
+                COUNT(DISTINCT CASE WHEN assessed_fees.amount > COALESCE(posted_totals.amount_paid, 0) THEN assessed_fees.id END) AS outstanding_items,
+                SUM(GREATEST(assessed_fees.amount - COALESCE(posted_totals.amount_paid, 0), 0)) AS outstanding_balance", false)
+            ->from('student_enrollments AS enrollments')
+            ->join('students', 'students.id = enrollments.student_id', 'inner')
+            ->join($this->assessment_table . ' AS assessed_fees', 'assessed_fees.enrollment_id = enrollments.id', 'inner')
+            ->join('(SELECT enrollment_fee_id, SUM(amount_paid) AS amount_paid FROM ' . $this->payments_table . ' WHERE status = "posted" GROUP BY enrollment_fee_id) AS posted_totals', 'posted_totals.enrollment_fee_id = assessed_fees.id', 'left', false)
+            ->join('academic_sections AS sections', 'sections.id = enrollments.section_id', 'left')
+            ->where('students.deleted_at IS NULL', null, false)
+            ->where('enrollments.academic_year', trim((string) $schoolYear))
+            ->where_in('enrollments.status', ['active', 'completed']);
+
+        if (trim((string) $grade) !== '') {
+            $gradeCode = $this->grade_code($grade);
+            $gradeLabels = [$gradeCode, $this->grade_label($gradeCode)];
+            $this->db->where_in('enrollments.grade_level', array_values(array_unique($gradeLabels)));
+        }
+        if (trim((string) $section) !== '') {
+            $this->db->group_start()
+                ->where('sections.section', trim((string) $section))
+                ->or_where('enrollments.section', trim((string) $section))
+                ->group_end();
+        }
+        if (trim((string) $search) !== '') {
+            $term = trim((string) $search);
+            $this->db->group_start()->like('students.student_no', $term)->or_like('students.first_name', $term)
+                ->or_like('students.middle_name', $term)->or_like('students.last_name', $term)
+                ->or_like("CONCAT_WS(' ', students.first_name, NULLIF(students.middle_name, ''), students.last_name, NULLIF(students.suffix, ''))", $term, 'both', false)->group_end();
+        }
+        if ((int) $enrollmentId > 0) $this->db->where('enrollments.id', (int) $enrollmentId);
+
+        $rows = $this->db->group_by([
+                'students.id', 'students.student_no', 'students.first_name', 'students.middle_name', 'students.last_name', 'students.suffix',
+                'enrollments.id', 'enrollments.academic_year', 'enrollments.grade_level', 'sections.section', 'enrollments.section'
+            ])
+            ->having('outstanding_balance >', 0)
+            ->order_by('outstanding_balance', 'DESC')
+            ->order_by('students.last_name', 'ASC')->order_by('students.first_name', 'ASC')
+            ->get()->result();
+
+        foreach ($rows as $row) $row->grade_level = $this->grade_label($row->grade_level);
+        return $rows;
+    }
+
+    /** All assessed fee items and posted payment totals for a reminder statement. */
+    public function get_fee_items_for_reminder($enrollmentId)
+    {
+        $this->db->reset_query();
+        return $this->db->select('assessed_fees.id AS enrollment_fee_id, assessed_fees.fee_category, assessed_fees.payment_label, assessed_fees.payment_date, assessed_fees.amount AS amount_due, COALESCE(posted_totals.amount_paid, 0) AS amount_paid, GREATEST(assessed_fees.amount - COALESCE(posted_totals.amount_paid, 0), 0) AS balance', false)
+            ->from($this->assessment_table . ' AS assessed_fees')
+            ->join('student_enrollments AS enrollments', 'enrollments.id = assessed_fees.enrollment_id', 'inner')
+            ->join('(SELECT enrollment_fee_id, SUM(amount_paid) AS amount_paid FROM ' . $this->payments_table . ' WHERE status = "posted" GROUP BY enrollment_fee_id) AS posted_totals', 'posted_totals.enrollment_fee_id = assessed_fees.id', 'left', false)
+            ->where('enrollments.id', (int) $enrollmentId)->where_in('enrollments.status', ['active', 'completed'])
+            ->order_by('assessed_fees.fee_category', 'ASC')->order_by('assessed_fees.payment_date', 'ASC')->order_by('assessed_fees.payment_sequence', 'ASC')
+            ->get()->result();
+    }
+
+    /** Return guardian contacts in primary-first order for reminder delivery. */
+    public function get_guardians_for_reminder($studentId)
+    {
+        return $this->db->select('first_name, last_name, email')->from('student_guardians')
+            ->where('student_id', (int) $studentId)->where('email IS NOT NULL', null, false)->where("TRIM(email) <> ''", null, false)
+            ->order_by('is_primary', 'DESC')->order_by('id', 'ASC')->get()->result();
+    }
+
     /** Get one student summary so the selected record can be confirmed. */
     public function get_student_payment_summary($student_id, $academic_year = null)
     {

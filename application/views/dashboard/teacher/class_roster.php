@@ -20,6 +20,7 @@
         <div>
                 <h2 class="h6 fw-bold mb-1">Student grades</h2>
                 <p class="small text-secondary mb-0"><?= count($students); ?> active student<?= count($students) === 1 ? '' : 's'; ?>. Enter grades from 0 to 100 and submit them for review.</p>
+                <p class="small text-secondary mb-0">Pending review means awaiting a decision; returned means update the grades using the reviewer note; incomplete means one or more grade periods are blank; approved means a complete grade set was accepted.</p>
         </div>
     </div>
     <div class="table-responsive">
@@ -53,7 +54,9 @@
                             </td>
                         <?php endforeach; ?>
                         <td class="text-end pe-3">
-                            <div class="small mb-2"><?php if (!$gradeRecord): ?><span class="badge text-bg-secondary">Not entered</span><?php elseif ($gradeRecord->review_status === 'approved'): ?><span class="badge text-bg-success">Approved</span><?php elseif ($gradeRecord->review_status === 'returned'): ?><span class="badge text-bg-warning">Returned for changes</span><?php else: ?><span class="badge text-bg-info">Pending review</span><?php endif; ?></div>
+                            <?php $gradeSetComplete = $gradeRecord !== null; if ($gradeRecord) foreach (['prelim_grade', 'midterm_grade', 'finals_grade', 'final_grade'] as $gradeField) if ($gradeRecord->{$gradeField} === null) $gradeSetComplete = false; ?>
+                            <div class="small mb-2"><?php if (!$gradeRecord): ?><span class="badge text-bg-secondary">Not entered</span><?php elseif ($gradeRecord->review_status === 'approved' && $gradeSetComplete): ?><span class="badge text-bg-success">Approved</span><?php elseif ($gradeRecord->review_status === 'approved'): ?><span class="badge text-bg-warning">Incomplete</span><?php elseif ($gradeRecord->review_status === 'returned'): ?><span class="badge text-bg-warning">Returned for changes</span><?php else: ?><span class="badge text-bg-info">Pending review</span><?php endif; ?></div>
+                            <?php if ($gradeRecord && $gradeRecord->review_status === 'returned' && trim((string) $gradeRecord->review_note) !== ''): ?><div class="small text-warning-emphasis mb-2"><strong>Reviewer note:</strong> <?= html_escape($gradeRecord->review_note); ?></div><?php endif; ?>
                             <form id="<?= $formId; ?>" method="post" action="<?= site_url('my-classes/' . (int) $assignment->id . '/grades'); ?>">
                                 <input type="hidden" name="<?= html_escape($this->security->get_csrf_token_name()); ?>" value="<?= html_escape($this->security->get_csrf_hash()); ?>">
                                 <input type="hidden" name="enrollment_id" value="<?= (int) $student->enrollment_id; ?>">

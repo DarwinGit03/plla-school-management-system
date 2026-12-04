@@ -200,6 +200,7 @@ class My_classes extends MY_Controller
             return redirect('my-classes/' . (int) $assignmentId . '/attendance?' . http_build_query(['section_id' => $sectionId, 'date' => $date]));
         }
         $statuses = [];
+        $studentsByEnrollment = [];
         foreach ($students as $student) {
             $key = (string) $student->enrollment_id;
             $status = isset($posted[$key]) ? trim((string) $posted[$key]) : '';
@@ -208,6 +209,7 @@ class My_classes extends MY_Controller
                 return redirect('my-classes/' . (int) $assignmentId . '/attendance?' . http_build_query(['section_id' => $sectionId, 'date' => $date]));
             }
             $statuses[(int) $student->enrollment_id] = $status;
+            $studentsByEnrollment[(int) $student->enrollment_id] = $student;
         }
         $session = $this->academic_records_model->get_attendance_session($assignmentId, $sectionId, $date);
         $actorId = (int) $this->session->userdata('user_id');
@@ -225,27 +227,39 @@ class My_classes extends MY_Controller
             $records = $this->academic_records_model->get_attendance_for_session((int) $session->id);
             $reason = trim((string) $this->input->post('correction_reason', true));
             $changes = [];
+            $additions = [];
             foreach ($statuses as $enrollmentId => $status) {
                 $record = $records[$enrollmentId] ?? null;
-                if (!$record) continue;
-                if ($record->attendance_status !== $status) $changes[] = [$record, $status];
+                if (!$record) $additions[$enrollmentId] = $status;
+                elseif ($record->attendance_status !== $status) $changes[] = ['record' => $record, 'status' => $status];
             }
             if ($changes && (strlen($reason) < 5 || strlen($reason) > 500)) {
                 $this->session->set_flashdata('error', 'Attendance changes require a reason between 5 and 500 characters.');
                 return redirect('my-classes/' . (int) $assignmentId . '/attendance?' . http_build_query(['section_id' => $sectionId, 'date' => $date]));
             }
-            $correctionChanges = array_map(function ($change) { return ['record' => $change[0], 'status' => $change[1]]; }, $changes);
-            $result = $this->academic_records_model->request_attendance_corrections($correctionChanges, $reason, $actorId);
+            $result = $this->academic_records_model->complete_attendance_session((int) $session->id, $additions, $changes, $reason, $actorId);
             if (empty($result['ok'])) {
-                $this->session->set_flashdata('error', 'Attendance corrections could not be submitted. At least one may already have a pending request.');
+                $this->session->set_flashdata('error', 'Attendance could not be updated. Refresh the roster and try again; recorded status changes may already have a pending review request.');
                 return redirect('my-classes/' . (int) $assignmentId . '/attendance?' . http_build_query(['section_id' => $sectionId, 'date' => $date]));
             }
-            foreach ($changes as $change) {
-                $this->audit_log_service->log('Academic attendance', 'ATTENDANCE_CORRECTION_REQUESTED', (int) $change[0]->id,
-                    'Requested attendance correction from ' . $change[0]->attendance_status . ' to ' . $change[1] . ' for ' . $assignment->subject_name . ' on ' . $date . '. Reason: ' . $reason,
-                    ['attendance_id' => (int) $change[0]->id, 'from' => $change[0]->attendance_status, 'to' => $change[1], 'reason' => $reason]);
+            foreach ($result['added'] as $added) {
+                $student = $studentsByEnrollment[$added['enrollment_id']];
+                $studentName = trim(implode(' ', array_filter([$student->first_name, $student->middle_name, $student->last_name])));
+                $this->audit_log_service->log('Academic attendance', 'ATTENDANCE_ADDED', (int) $added['attendance_id'],
+                    'Added ' . $added['status'] . ' attendance for ' . $studentName . ' (student no. ' . ($student->student_no ?: 'not recorded') . ') in ' . $assignment->subject_name . ' on ' . $date . '.',
+                    ['attendance_id' => (int) $added['attendance_id'], 'enrollment_id' => (int) $added['enrollment_id'], 'session_id' => (int) $session->id, 'status' => $added['status'], 'date' => $date]);
             }
-            $this->session->set_flashdata('success', $changes ? 'Attendance corrections submitted for review.' : 'Attendance is already up to date.');
+            foreach ($result['changes'] as $change) {
+                $record = $change['record'];
+                $this->audit_log_service->log('Academic attendance', 'ATTENDANCE_CORRECTION_REQUESTED', (int) $record->id,
+                    'Requested attendance correction from ' . $record->attendance_status . ' to ' . $change['status'] . ' for ' . $assignment->subject_name . ' on ' . $date . '. Reason: ' . $reason,
+                    ['attendance_id' => (int) $record->id, 'from' => $record->attendance_status, 'to' => $change['status'], 'reason' => $reason]);
+            }
+            if ($result['added'] && $result['changes']) $message = 'Missing attendance entries added; recorded status changes were submitted for review.';
+            elseif ($result['added']) $message = 'Missing attendance entries added.';
+            elseif ($result['changes']) $message = 'Attendance corrections submitted for review.';
+            else $message = 'Attendance is already up to date.';
+            $this->session->set_flashdata('success', $message);
         }
         return redirect('my-classes/' . (int) $assignmentId . '/attendance?' . http_build_query(['section_id' => $sectionId, 'date' => $date]));
     }
